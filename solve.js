@@ -266,7 +266,7 @@ function pushLine(out, op, parts, idx, partsLen) {
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
-export function run(input) {
+function runJs(input) {
   const oldText = input.old;
   const newText = input.new;
   const aParts = oldText.split('\n');
@@ -378,4 +378,54 @@ export function run(input) {
     for (; at < oldEnd; at++) pushLine(out, '=', aParts, at, aL);
   }
   return out.join('');
+}
+
+// ---- WASM fast path (diff.wasm, compiled from src/lib.rs; see README) ----
+// The JS implementation above (runJs) is the exact, verified fallback: the
+// WASM solver verifies every kept line by byte comparison and returns 0 on
+// any failure, in which case run() falls back to runJs.
+import { readFileSync } from 'node:fs';
+
+let wasm = null;
+try {
+  const bytes = readFileSync(new URL('./diff.wasm', import.meta.url));
+  wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
+} catch {
+  wasm = null;
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+let u8 = wasm ? new Uint8Array(wasm.memory.buffer) : null;
+
+function refreshU8() {
+  if (u8.buffer !== wasm.memory.buffer) u8 = new Uint8Array(wasm.memory.buffer);
+}
+
+/** makefun-diff 1.0.0's answer for one case's input (WASM fast path, JS fallback). */
+export function run(input) {
+  if (wasm) {
+    try {
+      const oldS = input.old;
+      const newS = input.new;
+      const oldCap = Math.max(1, oldS.length * 3);
+      const newCap = Math.max(1, newS.length * 3);
+      if (wasm.reset) wasm.reset();
+      const ptr = wasm.alloc(oldCap + newCap);
+      refreshU8();
+      const oldLen = enc.encodeInto(oldS, u8.subarray(ptr, ptr + oldCap)).written;
+      const nptr = ptr + oldCap;
+      const newLen = enc.encodeInto(newS, u8.subarray(nptr, nptr + newCap)).written;
+      const packed = wasm.solve(ptr, oldLen, nptr, newLen);
+      if (packed !== 0n) {
+        const outPtr = Number(packed >> 32n);
+        const outLen = Number(packed & 0xffffffffn);
+        refreshU8();
+        return dec.decode(u8.subarray(outPtr, outPtr + outLen));
+      }
+    } catch {
+      // Fall through to the exact JS implementation below.
+    }
+  }
+  return runJs(input);
 }
